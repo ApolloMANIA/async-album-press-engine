@@ -25,7 +25,7 @@ docker compose up --build
 | API docs | http://localhost:8000/docs |
 | Health | http://localhost:8000/health |
 
-Scale workers while a large ZIP runs:
+Photos in one album are separate tasks, so extra workers speed up a single large album:
 
 ```bash
 docker compose up --build --scale worker=3
@@ -52,7 +52,7 @@ Browser ──multipart upload──► FastAPI
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/jobs` | Multipart: `files` (ZIP and/or images), `title`, `max_width`, `quality`, `strip_exif`, `layout`, `grid_cols` |
+| `POST` | `/api/jobs` | Returns `202`. Multipart: `files` (ZIP and/or images), `title`, `max_width`, `quality`, `strip_exif`, `layout`, `grid_cols` |
 | `GET` | `/api/jobs` | List jobs |
 | `GET` | `/api/jobs/{id}/events` | SSE progress |
 | `GET` | `/api/jobs/{id}/download?kind=pdf\|zip` | Download outputs |
@@ -62,12 +62,25 @@ Limits: **100 MB** upload, **200** files, formats `jpg/png/webp/gif/bmp/tiff` (+
 
 ## Job stages
 
-1. `validate` — load workspace  
-2. `extract` — unpack ZIP if present  
-3. `process` — resize/compress each photo  
-4. `pack` — build ZIP  
-5. `render_pdf` — album PDF  
-6. `finalize` — ready to download  
+1. `validate` — load workspace
+2. `extract` — unpack ZIPs if present
+3. `process` — one task per photo, spread across all workers
+4. `pack` — build ZIP
+5. `render_pdf` — album PDF
+6. `finalize` — ready to download
+
+Stages 1–2 run in `prepare_album`, stage 3 in `process_photo`, and 4–6 in `finish_album`, joined by a Celery chord. A bad upload fails the job with a reason; unexpected errors are retried once.
+
+## Tests
+
+They use a temporary Postgres and an in-memory Redis server, so Docker is not needed (Python 3.12):
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest
+PYTHONPATH=. python tests/benchmark.py
+```
 
 ## Layout
 

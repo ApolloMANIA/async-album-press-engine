@@ -9,6 +9,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 
+MAX_PHOTOS = 200
+
 
 class AlbumError(ValueError):
     pass
@@ -16,6 +18,15 @@ class AlbumError(ValueError):
 
 def is_image_path(path: Path) -> bool:
     return path.suffix.lower() in IMAGE_SUFFIXES and not path.name.startswith(".")
+
+
+def unique_path(path: Path) -> Path:
+    """Photos often share a name (IMG_0001.jpg), so number repeats instead of overwriting them."""
+    candidate, n = path, 2
+    while candidate.exists():
+        candidate = path.with_stem(f"{path.stem} ({n})")
+        n += 1
+    return candidate
 
 
 def extract_zip(zip_path: Path, dest: Path) -> None:
@@ -32,7 +43,7 @@ def extract_zip(zip_path: Path, dest: Path) -> None:
                 target = (dest / name).resolve()
                 if not str(target).startswith(str(dest.resolve())):
                     continue
-                with zf.open(info) as src, target.open("wb") as out:
+                with zf.open(info) as src, unique_path(target).open("wb") as out:
                     out.write(src.read())
     except zipfile.BadZipFile as exc:
         raise AlbumError("Upload is not a valid ZIP file") from exc
