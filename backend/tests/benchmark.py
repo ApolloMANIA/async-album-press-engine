@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-import conftest  # noqa: F401  starts Postgres and Redis
+import conftest  # starts Postgres and Redis
 import httpx
 import uvicorn
 from PIL import Image
@@ -79,5 +79,6 @@ for count in (1, 3):
             w.terminate()
         for w in workers:
             w.wait(timeout=15)
+conftest._pg.cleanup()
 sys.stdout.flush()
-os._exit(0)  # the server thread and fake Redis have nothing to clean up
+os._exit(0)  # do not wait for the API server thread
