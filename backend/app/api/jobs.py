@@ -11,19 +11,18 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models.job import Job, JobStatus
 from app.schemas import JobOut
-from app.services.album_images import IMAGE_SUFFIXES, is_image_path
-from app.services.progress import channel_for, get_cached_progress
+from app.services.album_images import IMAGE_SUFFIXES, MAX_PHOTOS, is_image_path, unique_path
+from app.services.progress import channel_for
 from app.services.rate_limit import enforce_rate_limit
-from app.tasks.album_press import process_album
+from app.tasks.album_press import prepare_album
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 settings = get_settings()
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
-MAX_FILES = 200
 
 
 def _to_out(job: Job) -> JobOut:
@@ -50,7 +49,7 @@ def _parse_bool(value: str | None, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-@router.post("", response_model=JobOut, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=JobOut, status_code=status.HTTP_202_ACCEPTED)
 async def create_job(
     request: Request,
     db: Session = Depends(get_db),
@@ -66,8 +65,8 @@ async def create_job(
 
     if not files:
         raise HTTPException(status_code=400, detail="Upload a ZIP or one or more images")
-    if len(files) > MAX_FILES:
-        raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_FILES})")
+    if len(files) > MAX_PHOTOS:
+        raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_PHOTOS})")
 
     max_width = max(400, min(int(max_width), 4000))
     quality = max(40, min(int(quality), 95))
@@ -93,7 +92,7 @@ async def create_job(
                     status_code=400,
                     detail=f"Unsupported file type: {name}. Use ZIP or jpg/png/webp/gif.",
                 )
-            dest = raw_dir / name
+            dest = unique_path(raw_dir / name)
             with dest.open("wb") as out:
                 while True:
                     chunk = await upload.read(1024 * 1024)
@@ -127,6 +126,7 @@ async def create_job(
         raise HTTPException(status_code=400, detail="No images found in upload")
 
     report_title = (title or "").strip() or "Album Press"
+    report_title = report_title[:255]
 
     job = Job(
         id=job_id,
@@ -148,7 +148,7 @@ async def create_job(
     db.commit()
     db.refresh(job)
 
-    async_result = process_album.delay(str(job.id))
+    async_result = prepare_album.delay(str(job.id))
     job.celery_task_id = async_result.id
     db.commit()
     db.refresh(job)
@@ -171,30 +171,35 @@ def get_job(job_id: UUID, db: Session = Depends(get_db)) -> JobOut:
 
 @router.get("/{job_id}/events")
 async def job_events(job_id: UUID, db: Session = Depends(get_db)) -> StreamingResponse:
-    job = db.get(Job, job_id)
-    if not job:
+    if not db.get(Job, job_id):
         raise HTTPException(status_code=404, detail="Job not found")
 
     channel = channel_for(job_id)
 
+    def load_snapshot() -> dict:
+        with SessionLocal() as session:
+            job = session.get(Job, job_id)
+            return {
+                "job_id": str(job.id),
+                "progress": job.progress,
+                "stage": job.stage,
+                "message": job.message,
+                "status": job.status.value,
+            }
+
     async def event_stream():
         terminal = {"completed", "failed", "cancelled"}
-        cached = get_cached_progress(job_id)
-        snapshot = cached or {
-            "job_id": str(job.id),
-            "progress": job.progress,
-            "stage": job.stage,
-            "message": job.message,
-            "status": job.status.value if hasattr(job.status, "value") else str(job.status),
-        }
-        yield f"data: {json.dumps(snapshot)}\n\n"
-        if snapshot.get("status") in terminal:
-            return
-
         client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
         pubsub = client.pubsub()
-        pubsub.subscribe(channel)
         try:
+            # Subscribe before reading the job, so an update in between is not missed.
+            pubsub.subscribe(channel)
+            await asyncio.to_thread(pubsub.get_message, timeout=1.0)
+            snapshot = await asyncio.to_thread(load_snapshot)
+            yield f"data: {json.dumps(snapshot)}\n\n"
+            if snapshot["status"] in terminal:
+                return
+
             while True:
                 message = await asyncio.to_thread(
                     pubsub.get_message,
@@ -277,17 +282,21 @@ def cancel_job(job_id: UUID, db: Session = Depends(get_db)) -> JobOut:
     if job.celery_task_id:
         celery.control.revoke(job.celery_task_id, terminate=True)
 
-    job.status = JobStatus.cancelled
-    job.message = "Cancelled by user"
-    job.stage = "cancelled"
+    # Only an unfinished job can be cancelled, even if it finished a moment ago.
+    cancelled = (
+        db.query(Job)
+        .filter(Job.id == job_id, Job.status.in_([JobStatus.queued, JobStatus.running]))
+        .update({"status": JobStatus.cancelled, "message": "Cancelled by user", "stage": "cancelled"})
+    )
     db.commit()
     db.refresh(job)
 
-    publish_progress(
-        job.id,
-        progress=job.progress,
-        stage="cancelled",
-        message="Cancelled by user",
-        status=JobStatus.cancelled.value,
-    )
+    if cancelled:
+        publish_progress(
+            job.id,
+            progress=job.progress,
+            stage="cancelled",
+            message="Cancelled by user",
+            status=JobStatus.cancelled.value,
+        )
     return _to_out(job)

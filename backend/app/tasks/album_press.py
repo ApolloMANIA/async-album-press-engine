@@ -1,194 +1,167 @@
-import os
+"""Album pipeline: prepare_album -> one process_photo task per photo (any worker) -> finish_album."""
+
+import shutil
 import zipfile
-from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from celery.exceptions import MaxRetriesExceededError
+from celery import chord
 
 from app.celery_app import celery
 from app.config import get_settings
 from app.database import SessionLocal
 from app.models.job import Job, JobStatus
-from app.services.album_images import AlbumError, discover_images, extract_zip, process_image
+from app.services.album_images import (
+    MAX_PHOTOS,
+    AlbumError,
+    discover_images,
+    extract_zip,
+    process_image,
+)
 from app.services.album_pdf import build_album_pdf
-from app.services.progress import publish_progress
+from app.services.progress import count_done, publish_progress
 
 settings = get_settings()
 
+ACTIVE = (JobStatus.queued, JobStatus.running)
 
-def _update_job(job_id: UUID, **fields) -> Job | None:
-    db = SessionLocal()
-    try:
+
+def _load_job(job_id: UUID) -> Job:
+    with SessionLocal() as db:
         job = db.get(Job, job_id)
         if not job:
-            return None
-        for key, value in fields.items():
-            setattr(job, key, value)
-        job.updated_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(job)
+            raise AlbumError(f"Job {job_id} not found")
         return job
-    finally:
-        db.close()
 
 
-def _is_cancelled(job_id: UUID) -> bool:
-    db = SessionLocal()
-    try:
-        job = db.get(Job, job_id)
-        return bool(job and job.status == JobStatus.cancelled)
-    finally:
-        db.close()
+def _emit(
+    job_id: UUID,
+    progress: int,
+    stage: str,
+    message: str,
+    status: JobStatus = JobStatus.running,
+    **fields,
+) -> bool:
+    """Save and publish progress. Returns False if the job was already cancelled, failed or completed."""
+    message = message[:500]
+    with SessionLocal() as db:
+        updated = (
+            db.query(Job)
+            .filter(Job.id == job_id, Job.status.in_(ACTIVE))
+            .update({"progress": progress, "stage": stage, "message": message, "status": status, **fields})
+        )
+        db.commit()
+    if updated:
+        publish_progress(job_id, progress=progress, stage=stage, message=message, status=status.value)
+    return bool(updated)
 
 
-def _emit(job_id: UUID, progress: int, stage: str, message: str, status: str) -> None:
-    _update_job(job_id, progress=progress, stage=stage, message=message, status=JobStatus(status))
-    publish_progress(job_id, progress=progress, stage=stage, message=message, status=status)
+def _retry_or_fail(task, job_id: UUID, exc: Exception):
+    # A bad upload stays bad, so only retry unexpected errors.
+    if isinstance(exc, AlbumError) or task.request.retries >= task.max_retries:
+        _emit(job_id, 0, "failed", str(exc), JobStatus.failed, error=str(exc))
+        raise exc
+    raise task.retry(exc=exc, countdown=2)
 
 
-def _build_zip(files: list[Path], out_path: Path) -> Path:
+def _build_zip(files: list[Path], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for path in files:
             zf.write(path, arcname=path.name)
-    return out_path
 
 
-@celery.task(bind=True, name="app.tasks.album_press.process_album", max_retries=1)
-def process_album(self, job_id: str) -> dict:
+@celery.task(bind=True, max_retries=1)
+def prepare_album(self, job_id: str) -> None:
     uid = UUID(job_id)
-
     try:
-        if _is_cancelled(uid):
-            return {"status": "cancelled"}
+        if not _emit(uid, 3, "validate", "Loading album job"):
+            return
+        payload = dict(_load_job(uid).payload)
+        raw_dir = Path(payload["work_dir"]) / "raw"
+        if not raw_dir.exists():
+            raise AlbumError("Upload workspace missing")
 
-        _emit(uid, 3, "validate", "Loading album job", JobStatus.running.value)
-
-        db = SessionLocal()
-        try:
-            job = db.get(Job, uid)
-            if not job:
-                raise ValueError(f"Job {job_id} not found")
-            payload = dict(job.payload or {})
-            title = job.title
-        finally:
-            db.close()
-
-        work_dir = Path(payload.get("work_dir", ""))
-        if not work_dir.exists():
-            raise FileNotFoundError("Upload workspace missing")
-
-        raw_dir = work_dir / "raw"
-        processed_dir = work_dir / "processed"
-        processed_dir.mkdir(parents=True, exist_ok=True)
-
-        max_width = int(payload.get("max_width") or 1600)
-        quality = int(payload.get("quality") or 85)
-        strip_exif = bool(payload.get("strip_exif", True))
-        layout = str(payload.get("layout") or "page")
-        grid_cols = int(payload.get("grid_cols") or 2)
-
-        # Expand ZIP if present
-        zip_uploads = list(raw_dir.glob("*.zip"))
-        if zip_uploads:
-            _emit(uid, 8, "extract", "Unpacking ZIP", JobStatus.running.value)
-            extract_dir = raw_dir / "unzipped"
-            extract_zip(zip_uploads[0], extract_dir)
-
-        if _is_cancelled(uid):
-            _emit(uid, 8, "extract", "Cancelled", JobStatus.cancelled.value)
-            return {"status": "cancelled"}
+        zips = sorted(p for p in raw_dir.iterdir() if p.suffix.lower() == ".zip")
+        if zips:
+            if not _emit(uid, 8, "extract", "Unpacking ZIP"):
+                return
+            unzipped = raw_dir / "unzipped"
+            shutil.rmtree(unzipped, ignore_errors=True)  # left over if this task is being retried
+            for n, path in enumerate(zips):
+                extract_zip(path, unzipped / str(n))
 
         images = discover_images(raw_dir)
         if not images:
             raise AlbumError("No images found in upload (jpg, png, webp, gif, …)")
+        if len(images) > MAX_PHOTOS:
+            raise AlbumError(f"Too many photos: {len(images)} (max {MAX_PHOTOS})")
 
         payload["image_count"] = len(images)
-        _update_job(uid, payload=payload)
-
-        _emit(
-            uid,
-            12,
-            "process",
-            f"Processing 0/{len(images)} photos",
-            JobStatus.running.value,
+        if not _emit(uid, 12, "process", f"Processing 0/{len(images)} photos", payload=payload):
+            return
+        chord(process_photo.s(job_id, i, str(src), len(images)) for i, src in enumerate(images))(
+            finish_album.s(job_id)
         )
-
-        processed: list[Path] = []
-        for i, src in enumerate(images):
-            if _is_cancelled(uid):
-                _emit(uid, int(12 + (i / len(images)) * 70), "process", "Cancelled", JobStatus.cancelled.value)
-                return {"status": "cancelled"}
-
-            dest = processed_dir / f"{i:04d}_{src.stem}.jpg"
-            out = process_image(
-                src,
-                dest,
-                max_width=max_width,
-                quality=quality,
-                strip_exif=strip_exif,
-            )
-            processed.append(out)
-            pct = 12 + int(((i + 1) / len(images)) * 70)
-            _emit(
-                uid,
-                pct,
-                "process",
-                f"Processing {i + 1}/{len(images)} photos",
-                JobStatus.running.value,
-            )
-
-        if _is_cancelled(uid):
-            _emit(uid, 82, "process", "Cancelled", JobStatus.cancelled.value)
-            return {"status": "cancelled"}
-
-        pdf_path = Path(settings.pdf_output_dir) / f"{job_id}.pdf"
-        zip_path = Path(settings.pdf_output_dir) / f"{job_id}.zip"
-
-        _emit(uid, 86, "pack", "Building compressed ZIP", JobStatus.running.value)
-        _build_zip(processed, zip_path)
-
-        if _is_cancelled(uid):
-            for p in (pdf_path, zip_path):
-                if p.exists():
-                    os.remove(p)
-            _emit(uid, 86, "pack", "Cancelled", JobStatus.cancelled.value)
-            return {"status": "cancelled"}
-
-        _emit(uid, 92, "render_pdf", "Building album PDF", JobStatus.running.value)
-        build_album_pdf(
-            processed,
-            pdf_path,
-            title=title,
-            layout=layout,
-            grid_cols=grid_cols,
-        )
-
-        if _is_cancelled(uid):
-            for p in (pdf_path, zip_path):
-                if p.exists():
-                    os.remove(p)
-            _emit(uid, 92, "render_pdf", "Cancelled", JobStatus.cancelled.value)
-            return {"status": "cancelled"}
-
-        payload["result_zip"] = str(zip_path)
-        payload["image_count"] = len(processed)
-        _emit(uid, 100, "finalize", "Album ready to download", JobStatus.completed.value)
-        _update_job(uid, result_path=str(pdf_path), error=None, payload=payload)
-        return {
-            "status": "completed",
-            "pdf": str(pdf_path),
-            "zip": str(zip_path),
-            "images": len(processed),
-        }
-
-    except MaxRetriesExceededError:
-        raise
     except Exception as exc:
-        try:
-            raise self.retry(exc=exc, countdown=2)
-        except MaxRetriesExceededError:
-            _emit(uid, 0, "failed", str(exc), JobStatus.failed.value)
-            _update_job(uid, error=str(exc), status=JobStatus.failed)
-            raise
+        _retry_or_fail(self, uid, exc)
+
+
+@celery.task(bind=True, max_retries=1)
+def process_photo(self, job_id: str, index: int, src: str, total: int) -> str | None:
+    uid = UUID(job_id)
+    try:
+        job = _load_job(uid)
+        if job.status not in ACTIVE:
+            return None
+        source = Path(src)
+        out = process_image(
+            source,
+            Path(job.payload["work_dir"]) / "processed" / f"{index:04d}_{source.stem}.jpg",
+            max_width=job.payload["max_width"],
+            quality=job.payload["quality"],
+            strip_exif=job.payload["strip_exif"],
+        )
+        done = count_done(uid, index)
+        _emit(uid, 12 + int(done / total * 70), "process", f"Processing {done}/{total} photos")
+        return str(out)
+    except Exception as exc:
+        _retry_or_fail(self, uid, exc)
+
+
+@celery.task(bind=True, max_retries=1)
+def finish_album(self, photos: list[str | None], job_id: str) -> None:
+    uid = UUID(job_id)
+    pdf_path = Path(settings.pdf_output_dir) / f"{job_id}.pdf"
+    zip_path = Path(settings.pdf_output_dir) / f"{job_id}.zip"
+    try:
+        if not _emit(uid, 86, "pack", "Building compressed ZIP"):
+            return
+        files = [Path(p) for p in photos]
+        _build_zip(files, zip_path)
+
+        if _emit(uid, 92, "render_pdf", "Building album PDF"):
+            job = _load_job(uid)
+            build_album_pdf(
+                files,
+                pdf_path,
+                title=job.title,
+                layout=job.payload["layout"],
+                grid_cols=job.payload["grid_cols"],
+            )
+            # Paths are saved together with the status, so "completed" always means downloadable.
+            if _emit(
+                uid,
+                100,
+                "finalize",
+                "Album ready to download",
+                JobStatus.completed,
+                result_path=str(pdf_path),
+                payload={**job.payload, "result_zip": str(zip_path)},
+            ):
+                return
+        # Cancelled along the way.
+        pdf_path.unlink(missing_ok=True)
+        zip_path.unlink(missing_ok=True)
+    except Exception as exc:
+        _retry_or_fail(self, uid, exc)
