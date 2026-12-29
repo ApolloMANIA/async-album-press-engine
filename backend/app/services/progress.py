@@ -32,14 +32,15 @@ def publish_progress(
         "message": message,
         "status": status,
     }
-    client = _client()
-    client.publish(channel_for(job_id), json.dumps(event))
-    client.setex(f"job:cache:{job_id}", 3600, json.dumps(event))
+    _client().publish(channel_for(job_id), json.dumps(event))
     return event
 
 
-def get_cached_progress(job_id: UUID | str) -> dict[str, Any] | None:
-    raw = _client().get(f"job:cache:{job_id}")
-    if not raw:
-        return None
-    return json.loads(raw)
+def count_done(job_id: UUID | str, index: int) -> int:
+    """Record a finished photo and return how many are done. A redelivered task is counted once."""
+    key = f"job:done:{job_id}"
+    pipe = _client().pipeline()
+    pipe.sadd(key, index)
+    pipe.scard(key)
+    pipe.expire(key, 3600)
+    return pipe.execute()[1]
